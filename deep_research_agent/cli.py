@@ -20,7 +20,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="deep_research_agent",
         description="Research a question with a team of AI agents "
-                    "and print a sourced outline.")
+                    "and print a sourced report.")
     question = parser.add_mutually_exclusive_group(required=True)
     question.add_argument("question", nargs="?", metavar="QUESTION",
                           help="The research question to answer")
@@ -31,7 +31,7 @@ def build_parser() -> argparse.ArgumentParser:
                              "canned sources (no API key, no network). "
                              "Also the default when OPENAI_API_KEY is not set.")
     parser.add_argument("--output", metavar="PATH",
-                        help="Write the Markdown outline to this file")
+                        help="Write the Markdown report to this file")
     parser.add_argument("--json", action="store_true",
                         help="Print the full result as JSON instead of Markdown")
     parser.add_argument("--max-results", metavar="N", type=int, default=5,
@@ -59,11 +59,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(result, indent=2))
     else:
-        print(result["outline"])
+        print(result["report"])
 
     if args.output:
-        Path(args.output).write_text(result["outline"], encoding="utf-8")
-        print(f"Markdown outline written to {args.output}", file=sys.stderr)
+        Path(args.output).write_text(result["report"], encoding="utf-8")
+        print(f"Markdown report written to {args.output}", file=sys.stderr)
 
     return 0
 

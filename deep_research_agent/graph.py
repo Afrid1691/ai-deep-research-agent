@@ -1,17 +1,19 @@
 """LangGraph orchestration for the research team.
 
 The graph fans the Planner's sub-questions out to Researcher agents that
-run in parallel, then joins at an outline step that renders the sourced
-outline:
+run in parallel, then the Fact-Checker cross-checks every note against
+its cited source, and the Writer turns the verified findings into the
+full Markdown report:
 
     START ─> planner ─┬─> researcher ─┐
-                      ├─> researcher ─┼─> outline ─> END
+                      ├─> researcher ─┼─> fact-checker ─> writer ─> END
                       └─> researcher ─┘
 
 Source gathering and note-writing happen in the Researcher agents; the
-outline step is deterministic Markdown rendering, so the shape of the
-output never depends on the model. The Fact-Checker and Writer agents
-arrive in Week 2; this week the outline is the report.
+Fact-Checker verifies each claim and the Writer writes the report, but
+the report's shape is deterministic Markdown rendering, so its structure
+never depends on the model. The outline step from Week 1 is kept as a
+legacy renderer; the report is the output now.
 """
 
 from __future__ import annotations
@@ -24,9 +26,15 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Send
 
-from .agents import plan_sub_questions, research_sub_question
+from .agents import (
+    check_claims,
+    plan_sub_questions,
+    research_sub_question,
+    write_report,
+)
+from .citations import consolidate_sources, remap_citations
 from .demo_llm import DemoChatModel
-from .search import SearchTool, get_search_tool
+from .search import SearchTool, Source, get_search_tool
 
 
 class ResearchState(TypedDict, total=False):
@@ -34,6 +42,9 @@ class ResearchState(TypedDict, total=False):
     sub_question: str
     sub_questions: list[str]
     findings: Annotated[list[dict[str, Any]], operator.add]
+    sources: list[Source]
+    checked_findings: list[dict[str, Any]]
+    report: str
     outline: str
 
 
@@ -83,6 +94,48 @@ def _researcher_node(llm: BaseChatModel, search_tool: SearchTool,
     return node
 
 
+def _fact_checker_node(llm: BaseChatModel):
+    def node(state: ResearchState) -> dict[str, Any]:
+        findings = sorted(
+            state.get("findings", []),
+            key=lambda f: state.get("sub_questions", []).index(
+                f["sub_question"])
+            if f["sub_question"] in state.get("sub_questions", []) else 0,
+        )
+        sources, remap = consolidate_sources(
+            findings, state["question"])
+        checked = check_claims(
+            llm, state["question"],
+            remap_citations(findings, remap), sources)
+        return {
+            "sources": sources,
+            "checked_findings": [
+                {**finding, "sources": sources} for finding in checked
+            ],
+        }
+
+    return node
+
+
+def _writer_node(llm: BaseChatModel):
+    def node(state: ResearchState) -> dict[str, Any]:
+        report_content = write_report(
+            llm,
+            state["question"],
+            state.get("checked_findings", []),
+            state.get("sources", []),
+        )
+        report = render_report(
+            report_content["title"],
+            report_content["summary"],
+            report_content["sections"],
+            state.get("sources", []),
+        )
+        return {"report": report, "outline": report}
+
+    return node
+
+
 def _outline_node(state: ResearchState) -> dict[str, Any]:
     findings = sorted(
         state.get("findings", []),
@@ -93,6 +146,35 @@ def _outline_node(state: ResearchState) -> dict[str, Any]:
     outline = render_outline(
         state["question"], state.get("sub_questions", []), findings)
     return {"outline": outline}
+
+
+def render_report(title: str, summary: str,
+                    sections: list[dict[str, Any]],
+                    sources: list[Source]) -> str:
+    """Render the Writer's content as the final Markdown report, with a
+    single consolidated Sources section at the end."""
+    lines = [f"# {title.strip()}", "", summary.strip(), ""]
+    for section in sections:
+        lines.append(f"## {section['heading']}")
+        lines.append("")
+        paragraphs = section.get("paragraphs", [])
+        if not paragraphs:
+            lines.append(
+                "_No verified claims were found for this sub-question._")
+            lines.append("")
+            continue
+        for paragraph in paragraphs:
+            lines.append(paragraph)
+            lines.append("")
+    lines.append("## Sources")
+    lines.append("")
+    if not sources:
+        lines.append("_No sources were cited._")
+        lines.append("")
+    for num, source in enumerate(sources, start=1):
+        lines.append(f"- [{num}] {source['title']} — {source['url']}")
+    lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
 
 
 def render_outline(question: str, sub_questions: list[str],
@@ -132,11 +214,13 @@ def build_graph(llm: BaseChatModel, search_tool: SearchTool,
     builder.add_node(
         "researcher",
         _researcher_node(llm, search_tool, max_results))
-    builder.add_node("outline", _outline_node)
+    builder.add_node("fact-checker", _fact_checker_node(llm))
+    builder.add_node("writer", _writer_node(llm))
     builder.add_edge(START, "planner")
     builder.add_conditional_edges("planner", _fan_out)
-    builder.add_edge("researcher", "outline")
-    builder.add_edge("outline", END)
+    builder.add_edge("researcher", "fact-checker")
+    builder.add_edge("fact-checker", "writer")
+    builder.add_edge("writer", END)
     return builder.compile()
 
 
@@ -145,9 +229,13 @@ def run_research(question: str, demo: bool = False,
     """Run the full research pipeline and return the result.
 
     The result dict has ``demo`` (True when the rule-based demo model and
-    canned sources produced the outline), ``question``, ``sub_questions``,
-    ``findings`` (one per sub-question, each with ``sources`` and cited
-    ``notes``), and ``outline`` (the rendered Markdown).
+    canned sources produced the report), ``question``, ``sub_questions``,
+    ``findings`` (one per sub-question, each with its local ``sources``
+    and cited ``notes``), ``sources`` (the consolidated, deduplicated
+    and ranked source list), ``checked_findings`` (the findings with
+    global citations and a Fact-Checker ``verdict`` on every note),
+    ``report`` (the full Markdown report), and ``outline`` (kept as an
+    alias of ``report`` for Week 1 callers).
     """
     if not question or not question.strip():
         raise ValueError("research question must not be empty")
@@ -160,5 +248,8 @@ def run_research(question: str, demo: bool = False,
         "question": question.strip(),
         "sub_questions": result.get("sub_questions", []),
         "findings": result.get("findings", []),
+        "sources": result.get("sources", []),
+        "checked_findings": result.get("checked_findings", []),
+        "report": result.get("report", ""),
         "outline": result.get("outline", ""),
     }

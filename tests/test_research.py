@@ -77,7 +77,7 @@ def test_outline_contains_question_sections_and_sources(result):
     for sub_question in result["sub_questions"]:
         assert sub_question in outline
     assert "langchain-ai.github.io/langgraph" in outline
-    assert "Sources:" in outline
+    assert "## Sources" in outline
 
 
 def test_render_outline_marks_unanswered_sub_questions():
@@ -172,7 +172,7 @@ def test_cli_prints_outline(capsys):
     assert main([SAMPLE_QUESTION, "--demo"]) == 0
     captured = capsys.readouterr()
     assert SAMPLE_QUESTION in captured.out
-    assert "Sources:" in captured.out
+    assert "## Sources" in captured.out
 
 
 def test_cli_json_output(capsys):

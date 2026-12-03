@@ -18,10 +18,12 @@ from typing import Any
 
 from langchain_core.language_models.chat_models import BaseChatModel
 
-from .prompts import PLANNER_PROMPT, RESEARCHER_PROMPT
+from .prompts import FACT_CHECKER_PROMPT, PLANNER_PROMPT, RESEARCHER_PROMPT, WRITER_PROMPT
 from .search import SearchTool, Source
 
 MAX_SUB_QUESTIONS = 5
+
+VERDICTS = ("supported", "partially_supported", "unsupported")
 
 
 class AgentError(RuntimeError):
@@ -111,3 +113,174 @@ def research_sub_question(
             continue
         notes.append({"point": point, "citation": citation})
     return {"sub_question": sub_question, "sources": sources, "notes": notes}
+
+
+def check_claims(
+    llm: BaseChatModel,
+    question: str,
+    findings: list[dict[str, Any]],
+    sources: list[Source],
+) -> list[dict[str, Any]]:
+    """Cross-check every Researcher note against its cited source.
+
+    ``findings`` must already carry global citation numbers (see
+    ``citations.remap_citations``) and ``sources`` is the consolidated
+    list those numbers index into. Returns copies of the findings with
+    each note enriched by ``verdict`` (one of ``supported``,
+    ``partially_supported``, ``unsupported``), ``corroborated_by`` (other
+    global source numbers supporting the same claim) and ``reason``.
+    Notes the model returns no verdict for are marked ``unsupported``
+    rather than silently trusted.
+    """
+    if not question or not question.strip():
+        raise ValueError("research question must not be empty")
+    findings_json = json.dumps(
+        [
+            {
+                "sub_question": f["sub_question"],
+                "notes": [
+                    {"point": n["point"], "citation": n["citation"]}
+                    for n in f.get("notes", [])
+                ],
+            }
+            for f in findings
+        ],
+        indent=2,
+    )
+    sources_json = json.dumps(
+        [
+            {"number": num, "title": s["title"], "url": s["url"],
+             "snippet": s["snippet"]}
+            for num, s in enumerate(sources, start=1)
+        ],
+        indent=2,
+    )
+    prompt = FACT_CHECKER_PROMPT.format(
+        question=question.strip(),
+        findings_json=findings_json,
+        sources_json=sources_json,
+    )
+    reply = llm.invoke(prompt)
+    parsed = _parse_json_reply(str(reply.content), "checks list")
+    raw_checks = parsed.get("checks")
+    if not isinstance(raw_checks, list):
+        raise AgentError(
+            "fact-checker returned no checks list: "
+            f"{str(reply.content)[:200]}")
+    by_point: dict[str, dict[str, Any]] = {}
+    for check in raw_checks:
+        if not isinstance(check, dict):
+            continue
+        point = str(check.get("point", "")).strip()
+        verdict = check.get("verdict")
+        if not point or verdict not in VERDICTS:
+            continue
+        corroborated = check.get("corroborated_by", [])
+        if not isinstance(corroborated, list):
+            corroborated = []
+        corroborated = sorted({
+            int(num) for num in corroborated
+            if isinstance(num, int) and 1 <= num <= len(sources)
+        })
+        by_point[point] = {
+            "verdict": verdict,
+            "corroborated_by": corroborated,
+            "reason": str(check.get("reason", "")).strip(),
+        }
+    checked: list[dict[str, Any]] = []
+    for finding in findings:
+        notes: list[dict[str, Any]] = []
+        for note in finding.get("notes", []):
+            verdict = by_point.get(note["point"])
+            if verdict is None:
+                verdict = {
+                    "verdict": "unsupported",
+                    "corroborated_by": [],
+                    "reason": "fact-checker returned no verdict for "
+                              "this claim",
+                }
+            notes.append({**note, **verdict})
+        checked.append({**finding, "notes": notes})
+    return checked
+
+
+def write_report(
+    llm: BaseChatModel,
+    question: str,
+    findings: list[dict[str, Any]],
+    sources: list[Source],
+) -> dict[str, Any]:
+    """Turn checked findings into the final report content.
+
+    Only notes with verdict ``supported`` or ``partially_supported``
+    reach the Writer; ``unsupported`` notes are excluded from the
+    report (they stay in the checked findings for inspection). Returns
+    ``{"title": ..., "summary": ..., "sections": [{"heading": ...,
+    "paragraphs": [...]}]}`` with inline ``[n]`` citations into
+    ``sources``; citation markers pointing outside the source list are
+    stripped rather than published.
+    """
+    if not question or not question.strip():
+        raise ValueError("research question must not be empty")
+    verified = [
+        {
+            "sub_question": f["sub_question"],
+            "notes": [
+                {"point": n["point"], "citation": n["citation"],
+                 "verdict": n.get("verdict", "unsupported")}
+                for n in f.get("notes", [])
+                if n.get("verdict") in ("supported", "partially_supported")
+            ],
+        }
+        for f in findings
+    ]
+    findings_json = json.dumps(verified, indent=2)
+    sources_json = json.dumps(
+        [
+            {"number": num, "title": s["title"], "url": s["url"]}
+            for num, s in enumerate(sources, start=1)
+        ],
+        indent=2,
+    )
+    prompt = WRITER_PROMPT.format(
+        question=question.strip(),
+        findings_json=findings_json,
+        sources_json=sources_json,
+    )
+    reply = llm.invoke(prompt)
+    parsed = _parse_json_reply(str(reply.content), "report object")
+    title = str(parsed.get("title", "")).strip()
+    summary = str(parsed.get("summary", "")).strip()
+    raw_sections = parsed.get("sections")
+    if not title or not summary or not isinstance(raw_sections, list):
+        raise AgentError(
+            "writer returned an incomplete report: "
+            f"{str(reply.content)[:200]}")
+    sections: list[dict[str, Any]] = []
+    for section in raw_sections:
+        if not isinstance(section, dict):
+            continue
+        heading = str(section.get("heading", "")).strip()
+        paragraphs = section.get("paragraphs")
+        if not heading or not isinstance(paragraphs, list):
+            continue
+        cleaned = [
+            _sanitize_citations(str(p).strip(), len(sources))
+            for p in paragraphs if str(p).strip()
+        ]
+        if cleaned:
+            sections.append({"heading": heading, "paragraphs": cleaned})
+    if not sections:
+        raise AgentError(
+            "writer returned no usable sections: "
+            f"{str(reply.content)[:200]}")
+    return {"title": title, "summary": summary, "sections": sections}
+
+
+def _sanitize_citations(paragraph: str, source_count: int) -> str:
+    """Drop ``[n]`` markers that point outside the source list, so the
+    report never cites a source that does not exist."""
+    def keep(match: re.Match[str]) -> str:
+        number = int(match.group(1))
+        return match.group(0) if 1 <= number <= source_count else ""
+    return re.sub(r"\[(\d+)\]", keep, paragraph)
