@@ -24,8 +24,8 @@ Writer produces a structured Markdown report with citations.
   everywhere in the report.
 
 The pipeline is orchestrated with **LangGraph**, the agents talk to the
-model through **LangChain**, and the whole thing is available as a CLI.
-A **FastAPI** service lands in Week 3 (see Roadmap).
+model through **LangChain**, and the whole thing is available as a CLI
+and as a **FastAPI** service with streamed progress reporting.
 
 ## Try it in 30 seconds (no API key needed)
 
@@ -71,7 +71,11 @@ The search tool is an abstraction (`deep_research_agent/search.py`):
 the pipeline only ever calls `search(query, max_results)`, so a new
 source — Tavily, Serper, an internal index — plugs in without touching
 the agents. The demo corpus scores sources by keyword overlap and is
-fully deterministic.
+fully deterministic. Live search is wrapped in a retry layer:
+transient failures (timeouts, connection errors, HTTP 429/5xx) are
+retried with exponential backoff, permanent failures (other HTTP 4xx)
+are not, and a sub-question whose search still fails after retries is
+reported honestly in the findings instead of sinking the whole run.
 
 Citation tracking (`deep_research_agent/citations.py`) consolidates the
 sources all Researchers cited into one deduplicated, ranked list before
@@ -99,19 +103,53 @@ python -m deep_research_agent "What is RAG?" --demo --json
 python -m deep_research_agent "What is RAG?" --demo --max-results 3
 ```
 
+### API (FastAPI)
+
+```bash
+uvicorn deep_research_agent.api:app --port 8000
+# or: python -m deep_research_agent.api
+```
+
+| Endpoint | What it does |
+| --- | --- |
+| `GET /health` | Liveness check (`{"status": "ok", ...}`) |
+| `POST /research` | Run the pipeline; returns the Markdown report, consolidated sources, sub-questions, and per-agent progress events |
+| `POST /research/stream` | Same run streamed as newline-delimited JSON — one progress event as each agent finishes (planner → researchers → fact-checker → writer), then a final `done` event with the full result |
+| `GET /docs` | Interactive OpenAPI docs |
+
+```bash
+# Full report as JSON (demo mode, no API key needed)
+curl -s -X POST localhost:8000/research \
+  -H 'content-type: application/json' \
+  -d '{"question": "What is hybrid search?", "demo": true}'
+
+# Watch progress live, one event per agent
+curl -sN -X POST localhost:8000/research/stream \
+  -H 'content-type: application/json' \
+  -d '{"question": "What is hybrid search?", "demo": true}'
+```
+
+Request body: `question` (required), `demo` (default `false`; demo
+mode is also the automatic fallback when `OPENAI_API_KEY` is unset),
+`max_results` (1–10, default 5). Invalid bodies return `422`; search
+or model failures after retries return `502` on `POST /research`, and
+arrive as a final `{"stage": "error", ...}` line on the stream (the
+HTTP status is already `200` once streaming starts).
+
 ## Project layout
 
 ```
 deep_research_agent/
-  __init__.py        # run_research entry point
+  __init__.py        # run_research / iter_research entry points
   __main__.py        # python -m deep_research_agent
   agents.py          # Planner, Researcher, Fact-Checker + Writer agents
+  api.py             # FastAPI service: /health, /research, /research/stream
   citations.py       # source dedupe, ranking, citation renumbering
   cli.py             # command line entry point
   demo_llm.py        # rule-based stand-in chat model
-  graph.py           # LangGraph: planner -> researchers -> fact-checker -> writer
+  graph.py           # LangGraph pipeline + progress events (iter_research)
   prompts.py         # agent prompt templates
-  search.py          # search tool abstraction + demo corpus + DuckDuckGo
+  search.py          # search abstraction + demo corpus + DuckDuckGo + retries
 examples/
   sample_question.txt
   expected_outline.md   # Week 1 outline for the sample question
@@ -119,6 +157,7 @@ examples/
 tests/
   test_research.py   # Week 1 tests, all offline in demo mode
   test_week2.py      # citation tracking, Fact-Checker, Writer tests
+  test_week3.py      # FastAPI endpoints, streaming, search retries
 ```
 
 ## Configuration
@@ -138,9 +177,10 @@ this.
 - **Week 2 — done:** Fact-Checker agent + citation tracking, source
   dedupe and ranking, Writer agent producing the full Markdown report
   with a consolidated sources section, tests green (34 tests).
-- **Week 3:** FastAPI endpoint (`POST /research`) with progress
-  reporting, error handling and retries on the search tool, fuller test
-  coverage, usage docs.
+- **Week 3 — done:** FastAPI service (`POST /research` plus a streamed
+  `POST /research/stream` with per-agent progress events), search
+  retries with exponential backoff and graceful degradation, fuller
+  test coverage (63 tests), API usage docs.
 - **Week 4:** evaluation pass — LLM-as-a-judge scoring on sample
   questions (with a demo-mode fallback), README polish with a real
   example report in `examples/`, final test pass.

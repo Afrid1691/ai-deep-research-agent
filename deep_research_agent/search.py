@@ -7,14 +7,18 @@ the source of results can be swapped without touching the agents:
 - :class:`DemoSearchTool` — a small canned corpus scored by keyword
   overlap. Runs offline; this is what demo mode uses.
 - :class:`DuckDuckGoSearchTool` — a real web search against DuckDuckGo's
-  HTML endpoint. No API key needed. Retries and error handling land in
-  Week 3; for now a failed request raises :class:`SearchError`.
+  HTML endpoint. No API key needed.
+- :class:`RetryingSearchTool` — wraps a live tool and retries transient
+  failures (timeouts, connection errors, HTTP 429/5xx) with exponential
+  backoff, so one flaky request does not sink a research run.
 """
 
 from __future__ import annotations
 
 import html as html_lib
 import re
+import time
+from collections.abc import Callable
 from typing import Protocol, TypedDict
 
 import requests
@@ -29,7 +33,16 @@ class Source(TypedDict):
 
 
 class SearchError(RuntimeError):
-    """Raised when a live search cannot return results."""
+    """Raised when a live search cannot return results.
+
+    ``retryable`` marks transient failures (timeouts, connection errors,
+    HTTP 429/5xx) that :class:`RetryingSearchTool` may retry; permanent
+    failures (other HTTP 4xx) are not retried.
+    """
+
+    def __init__(self, message: str, *, retryable: bool = True) -> None:
+        super().__init__(message)
+        self.retryable = retryable
 
 
 class SearchTool(Protocol):
@@ -199,7 +212,9 @@ class DuckDuckGoSearchTool:
     """Real web search via DuckDuckGo's HTML endpoint.
 
     No API key is required. A failed request raises :class:`SearchError`
-    with the underlying cause attached; retries land in Week 3.
+    with the underlying cause attached; wrap it in
+    :class:`RetryingSearchTool` (as :func:`get_search_tool` does) to
+    retry transient failures with backoff.
     """
 
     def __init__(self, timeout: float = 15.0) -> None:
@@ -213,9 +228,20 @@ class DuckDuckGoSearchTool:
                 headers=_DDG_HEADERS,
                 timeout=self._timeout,
             )
-            response.raise_for_status()
         except requests.RequestException as exc:
-            raise SearchError(f"web search failed for {query!r}: {exc}") from exc
+            # Timeouts and connection errors are transient by nature.
+            raise SearchError(
+                f"web search failed for {query!r}: {exc}",
+                retryable=True) from exc
+        status = getattr(response, "status_code", 200)
+        if status == 429 or status >= 500:
+            raise SearchError(
+                f"web search failed for {query!r}: HTTP {status}",
+                retryable=True)
+        if status >= 400:
+            raise SearchError(
+                f"web search failed for {query!r}: HTTP {status}",
+                retryable=False)
         return self._parse(response.text, max_results)
 
     @staticmethod
@@ -233,13 +259,65 @@ class DuckDuckGoSearchTool:
         return results
 
 
+class RetryingSearchTool:
+    """Retry a search tool on transient failures, with exponential backoff.
+
+    Only :class:`SearchError` instances marked ``retryable`` are retried, up to
+    ``max_retries`` extra attempts, sleeping ``backoff_seconds * 2**n``
+    (capped at ``max_backoff_seconds``) between attempts. ``sleep`` is
+    injectable so tests can record delays instead of waiting. When every
+    attempt fails, the last error is re-raised with the attempt count.
+    """
+
+    def __init__(
+        self,
+        inner: SearchTool,
+        *,
+        max_retries: int = 3,
+        backoff_seconds: float = 0.5,
+        max_backoff_seconds: float = 8.0,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        if max_retries < 0:
+            raise ValueError("max_retries must not be negative")
+        self._inner = inner
+        self._max_retries = max_retries
+        self._backoff_seconds = backoff_seconds
+        self._max_backoff_seconds = max_backoff_seconds
+        self._sleep = sleep
+
+    def search(self, query: str, max_results: int = 5) -> list[Source]:
+        last_error: SearchError | None = None
+        for attempt in range(self._max_retries + 1):
+            try:
+                return self._inner.search(query, max_results=max_results)
+            except SearchError as exc:
+                last_error = exc
+                if not exc.retryable or attempt == self._max_retries:
+                    break
+                delay = min(
+                    self._backoff_seconds * (2 ** attempt),
+                    self._max_backoff_seconds,
+                )
+                if delay > 0:
+                    self._sleep(delay)
+        assert last_error is not None  # the loop always runs at least once
+        if self._max_retries and last_error.retryable:
+            raise SearchError(
+                f"{last_error} (after {self._max_retries + 1} attempts)",
+                retryable=True,
+            ) from last_error
+        raise last_error
+
+
 def get_search_tool(demo: bool = False) -> SearchTool:
-    """Return the demo corpus tool, or the live web search.
+    """Return the demo corpus tool, or the live web search with retries.
 
     Demo mode is chosen explicitly with ``demo=True``; the CLI also picks
     it automatically when no search is configured, so the pipeline always
-    runs offline.
+    runs offline. The live tool is wrapped in :class:`RetryingSearchTool`
+    so transient web failures are retried with backoff.
     """
     if demo:
         return DemoSearchTool()
-    return DuckDuckGoSearchTool()
+    return RetryingSearchTool(DuckDuckGoSearchTool())

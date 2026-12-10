@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import operator
 import os
+from collections.abc import Iterator
 from typing import Annotated, Any, TypedDict
 
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -224,6 +225,92 @@ def build_graph(llm: BaseChatModel, search_tool: SearchTool,
     return builder.compile()
 
 
+def _progress_event(node: str, update: dict[str, Any],
+                    state: dict[str, Any]) -> dict[str, Any]:
+    """Summarise one finished graph node as a progress event."""
+    if node == "planner":
+        detail = f"Planned {len(update.get('sub_questions', []))} sub-questions"
+    elif node == "researcher":
+        findings = update.get("findings", [])
+        finding = findings[0] if findings else {}
+        if finding.get("error"):
+            detail = (f"Search failed for {finding.get('sub_question', '')!r}; "
+                      "continuing without it")
+        else:
+            detail = (f"Researched {finding.get('sub_question', '')!r}: "
+                      f"{len(finding.get('notes', []))} cited note(s) from "
+                      f"{len(finding.get('sources', []))} source(s)")
+    elif node == "fact-checker":
+        checked = update.get("checked_findings", [])
+        notes = [n for f in checked for n in f.get("notes", [])]
+        verified = sum(
+            1 for n in notes
+            if n.get("verdict") in ("supported", "partially_supported"))
+        detail = (f"Fact-checked {len(notes)} claim(s); {verified} verified "
+                  f"against {len(update.get('sources', []))} source(s)")
+    elif node == "writer":
+        detail = "Wrote the Markdown report"
+    else:  # pragma: no cover - future nodes still report progress
+        detail = f"Finished {node}"
+    return {"stage": node, "status": "completed", "detail": detail}
+
+
+def iter_research(question: str, demo: bool = False,
+                  max_results: int = 5) -> Iterator[dict[str, Any]]:
+    """Run the pipeline, yielding a progress event as each agent finishes.
+
+    Events are ``{"stage", "status", "detail"}`` dicts in pipeline order
+    (planner, one researcher event per sub-question, fact-checker,
+    writer). The final event has ``stage == "done"`` and carries the
+    full result dict under ``result`` — the same dict
+    :func:`run_research` returns, including the ``progress`` list.
+    """
+    if not question or not question.strip():
+        raise ValueError("research question must not be empty")
+    question = question.strip()
+    llm = get_llm(demo=demo)
+    search_tool = get_search_tool(demo=using_demo(llm))
+    graph = build_graph(llm, search_tool, max_results=max_results)
+
+    state: dict[str, Any] = {"question": question, "findings": []}
+    progress: list[dict[str, Any]] = []
+    yield {"stage": "started", "status": "running",
+           "detail": f"Researching {question!r}"
+                     + (" (demo mode)" if using_demo(llm) else "")}
+    for chunk in graph.stream({"question": question},
+                              stream_mode="updates"):
+        for node, update in chunk.items():
+            if update is None:
+                continue
+            # Parallel researcher tasks may arrive as a list of updates.
+            updates = update if isinstance(update, list) else [update]
+            for single in updates:
+                if not isinstance(single, dict):
+                    continue
+                for key, value in single.items():
+                    if key == "findings":
+                        state["findings"].extend(value)
+                    else:
+                        state[key] = value
+                event = _progress_event(node, single, state)
+                progress.append(event)
+                yield event
+
+    result = {
+        "demo": using_demo(llm),
+        "question": question,
+        "sub_questions": state.get("sub_questions", []),
+        "findings": state.get("findings", []),
+        "sources": state.get("sources", []),
+        "checked_findings": state.get("checked_findings", []),
+        "report": state.get("report", ""),
+        "outline": state.get("outline", ""),
+        "progress": progress,
+    }
+    yield {"stage": "done", "status": "completed",
+           "detail": "Research complete", "result": result}
+
+
 def run_research(question: str, demo: bool = False,
                  max_results: int = 5) -> dict[str, Any]:
     """Run the full research pipeline and return the result.
@@ -234,22 +321,14 @@ def run_research(question: str, demo: bool = False,
     and cited ``notes``), ``sources`` (the consolidated, deduplicated
     and ranked source list), ``checked_findings`` (the findings with
     global citations and a Fact-Checker ``verdict`` on every note),
-    ``report`` (the full Markdown report), and ``outline`` (kept as an
-    alias of ``report`` for Week 1 callers).
+    ``report`` (the full Markdown report), ``outline`` (kept as an
+    alias of ``report`` for Week 1 callers), and ``progress`` (one event
+    per finished agent, as yielded by :func:`iter_research`).
     """
-    if not question or not question.strip():
-        raise ValueError("research question must not be empty")
-    llm = get_llm(demo=demo)
-    search_tool = get_search_tool(demo=using_demo(llm))
-    graph = build_graph(llm, search_tool, max_results=max_results)
-    result = graph.invoke({"question": question.strip()})
-    return {
-        "demo": using_demo(llm),
-        "question": question.strip(),
-        "sub_questions": result.get("sub_questions", []),
-        "findings": result.get("findings", []),
-        "sources": result.get("sources", []),
-        "checked_findings": result.get("checked_findings", []),
-        "report": result.get("report", ""),
-        "outline": result.get("outline", ""),
-    }
+    result: dict[str, Any] | None = None
+    for event in iter_research(question, demo=demo,
+                               max_results=max_results):
+        if event["stage"] == "done":
+            result = event["result"]
+    assert result is not None  # iter_research always ends with "done"
+    return result

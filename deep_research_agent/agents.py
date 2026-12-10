@@ -19,7 +19,7 @@ from typing import Any
 from langchain_core.language_models.chat_models import BaseChatModel
 
 from .prompts import FACT_CHECKER_PROMPT, PLANNER_PROMPT, RESEARCHER_PROMPT, WRITER_PROMPT
-from .search import SearchTool, Source
+from .search import SearchError, SearchTool, Source
 
 MAX_SUB_QUESTIONS = 5
 
@@ -77,12 +77,23 @@ def research_sub_question(
 
     Returns ``{"sub_question": ..., "sources": [...], "notes": [...]}``.
     When the search finds nothing, ``notes`` is empty and the outline
-    renderer says so plainly instead of inventing an answer.
+    renderer says so plainly instead of inventing an answer. A search
+    that still fails after retries degrades the same way, with the
+    failure recorded under ``error`` — one dead sub-question must not
+    sink the whole report.
     """
     if not sub_question or not sub_question.strip():
         raise ValueError("sub-question must not be empty")
-    sources: list[Source] = search_tool.search(
-        sub_question, max_results=max_results)
+    try:
+        sources: list[Source] = search_tool.search(
+            sub_question, max_results=max_results)
+    except SearchError as exc:
+        return {
+            "sub_question": sub_question,
+            "sources": [],
+            "notes": [],
+            "error": str(exc),
+        }
     if not sources:
         return {"sub_question": sub_question, "sources": [], "notes": []}
     sources_json = json.dumps(
