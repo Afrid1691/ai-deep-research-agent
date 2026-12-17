@@ -181,6 +181,71 @@ def _research_notes(sources_json: str) -> list[dict[str, Any]]:
     return notes
 
 
+def _judge_report(question: str, report: str,
+                  sources_json: str) -> dict[str, Any]:
+    """Rule-based judge: score the rubric from report structure alone.
+
+    Relevance is question-term overlap, grounding is citation density
+    and validity, coverage is the number of content sections, and
+    coherence is title/summary/sections/Sources structure. Deterministic,
+    like every other demo answer.
+    """
+    try:
+        sources = json.loads(sources_json)
+    except (json.JSONDecodeError, TypeError):
+        sources = []
+    source_count = len(sources) if isinstance(sources, list) else 0
+    q_words = _content_words(question)
+    r_words = _content_words(report)
+    overlap = len(q_words & r_words) / len(q_words) if q_words else 0.0
+    relevance = 5 if overlap >= 0.8 else 4 if overlap >= 0.6 else \
+        3 if overlap >= 0.4 else 2 if overlap >= 0.2 else 1
+
+    citations = [int(n) for n in re.findall(r"\[(\d+)\]", report)]
+    valid = [n for n in citations if 1 <= n <= source_count]
+    body = report.split("## Sources")[0]
+    sentences = [s for s in re.split(r"[.!?]\s", body) if len(s) > 20]
+    cited_ratio = len(valid) / len(sentences) if sentences else 0.0
+    if citations and len(valid) == len(citations) and cited_ratio >= 0.8:
+        grounding = 5
+    elif valid and cited_ratio >= 0.5:
+        grounding = 4
+    elif valid:
+        grounding = 3
+    elif citations:
+        grounding = 2
+    else:
+        grounding = 1
+
+    sections = [h for h in re.findall(r"^## (.+)$", report, re.MULTILINE)
+                if h.strip().lower() != "sources"]
+    coverage = 5 if len(sections) >= 4 else 4 if len(sections) == 3 else \
+        3 if len(sections) == 2 else 2 if sections else 1
+
+    structure = sum([
+        bool(re.search(r"^# ", report, re.MULTILINE)),
+        "## Sources" in report,
+        len(sections) >= 2,
+        len(report) > 500,
+    ])
+    coherence = max(1, structure + 1) if structure else 1
+
+    rationale = (
+        f"Demo judge: {len(valid)} valid citation(s) into "
+        f"{source_count} source(s) across {len(sections)} section(s); "
+        f"question-term overlap {overlap:.0%}."
+    )
+    return {
+        "scores": {
+            "relevance": relevance,
+            "grounding": grounding,
+            "coverage": coverage,
+            "coherence": coherence,
+        },
+        "rationale": rationale,
+    }
+
+
 class DemoChatModel(BaseChatModel):
     """A chat model that answers research prompts with rule-based JSON."""
 
@@ -236,6 +301,20 @@ class DemoChatModel(BaseChatModel):
                 sources_match.group(1).strip() if sources_match else "[]")
             content = json.dumps(
                 _write_report(question, findings_payload, sources_payload))
+        elif role == "judge":
+            question_match = re.search(
+                r"QUESTION:\n(.*?)\n\nREPORT:", prompt, re.DOTALL)
+            report_match = re.search(
+                r"REPORT:\n(.*?)\n\nSOURCES:", prompt, re.DOTALL)
+            sources_match = re.search(
+                r"SOURCES:\n(.*?)\n\nYou are evaluating", prompt, re.DOTALL)
+            question = (
+                question_match.group(1).strip() if question_match else "")
+            report = report_match.group(1).strip() if report_match else ""
+            sources_payload = (
+                sources_match.group(1).strip() if sources_match else "[]")
+            content = json.dumps(
+                _judge_report(question, report, sources_payload))
         else:
             content = json.dumps({})
 

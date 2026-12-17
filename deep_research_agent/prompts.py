@@ -68,3 +68,26 @@ The report has a short title, a 2-3 sentence summary synthesising the findings, 
 Reply with JSON only, no other text:
 {{"title": "...", "summary": "...", "sections": [{{"heading": "...", "paragraphs": ["...", "..."]}}]}}
 """
+
+JUDGE_PROMPT = """ROLE: judge
+QUESTION:
+{question}
+
+REPORT:
+{report}
+
+SOURCES:
+{sources_json}
+
+You are evaluating the research report above as an impartial judge. Score it from 1 (poor) to 5 (excellent) on each criterion:
+
+- "relevance" — does the report actually answer the question asked?
+- "grounding" — are claims backed by citations into the SOURCES list, with no unsupported or invented facts?
+- "coverage" — does it cover the background, current approaches, and trade-offs, or only one angle?
+- "coherence" — is it well structured and readable, with a clear summary and sections?
+
+Give a one-to-two sentence rationale naming the main strength and the main weakness.
+
+Reply with JSON only, no other text:
+{{"scores": {{"relevance": 4, "grounding": 5, "coverage": 3, "coherence": 4}}, "rationale": "..."}}
+"""
